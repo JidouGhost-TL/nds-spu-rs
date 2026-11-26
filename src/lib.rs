@@ -66,6 +66,6 @@ pub use bus::Bus;
 #[cfg(feature = "alloc")]
 pub use bus::Memory;
 pub use hardware::{
-    Channel, Hardware, BUS_CLOCK_HZ, OUTPUT_PERIOD, OUTPUT_RATE_FRACTION, OUTPUT_RATE_HZ,
+    Channel, Hardware, RegWrite, BUS_CLOCK_HZ, OUTPUT_PERIOD, OUTPUT_RATE_FRACTION, OUTPUT_RATE_HZ,
     TIMER_CLOCK_HZ,
 };

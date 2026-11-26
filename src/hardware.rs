@@ -61,6 +61,20 @@ pub struct Hardware {
     channels: [Channel; regs::CHANNELS],
     /// Timer clocks since the last output sample.
     mixer_phase: u32,
+    /// Register writes since the last [`Hardware::take_writes`], when logging is on.
+    #[cfg(feature = "alloc")]
+    log: Option<alloc::vec::Vec<RegWrite>>,
+}
+
+/// One logged register write (address, width in bytes, value), in program order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RegWrite {
+    /// Bus address.
+    pub addr: u32,
+    /// 1, 2 or 4.
+    pub size: u8,
+    /// Value written.
+    pub value: u32,
 }
 
 impl Default for Hardware {
@@ -86,6 +100,32 @@ impl Hardware {
             regs: [0; regs::LEN],
             channels: [Channel::default(); regs::CHANNELS],
             mixer_phase: 0,
+            #[cfg(feature = "alloc")]
+            log: None,
+        }
+    }
+
+    /// Start (or stop) logging register writes, e.g. to replay them on other hardware.
+    #[cfg(feature = "alloc")]
+    pub fn log_writes(&mut self, on: bool) {
+        self.log = if on {
+            Some(alloc::vec::Vec::new())
+        } else {
+            None
+        };
+    }
+
+    /// The writes logged since the last call.
+    #[cfg(feature = "alloc")]
+    pub fn take_writes(&mut self) -> alloc::vec::Vec<RegWrite> {
+        self.log.as_mut().map(core::mem::take).unwrap_or_default()
+    }
+
+    #[allow(unused_variables)]
+    fn record(&mut self, addr: u32, size: u8, value: u32) {
+        #[cfg(feature = "alloc")]
+        if let Some(l) = self.log.as_mut() {
+            l.push(RegWrite { addr, size, value });
         }
     }
 
@@ -147,6 +187,11 @@ impl Hardware {
 
     /// Write a register byte.
     pub fn write8(&mut self, addr: u32, value: u8) {
+        self.record(addr, 1, u32::from(value));
+        self.store8(addr, value);
+    }
+
+    fn store8(&mut self, addr: u32, value: u8) {
         let o = addr.wrapping_sub(regs::BASE) as usize;
         if o >= regs::LEN {
             return;
@@ -165,16 +210,18 @@ impl Hardware {
 
     /// Write a register halfword (little-endian, low byte first).
     pub fn write16(&mut self, addr: u32, value: u16) {
+        self.record(addr, 2, u32::from(value));
         let b = value.to_le_bytes();
-        self.write8(addr, b[0]);
-        self.write8(addr + 1, b[1]);
+        self.store8(addr, b[0]);
+        self.store8(addr + 1, b[1]);
     }
 
     /// Write a register word (little-endian, low byte first).
     pub fn write32(&mut self, addr: u32, value: u32) {
+        self.record(addr, 4, value);
         let b = value.to_le_bytes();
         for (i, v) in b.iter().enumerate() {
-            self.write8(addr + i as u32, *v);
+            self.store8(addr + i as u32, *v);
         }
     }
 
