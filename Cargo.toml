@@ -1,0 +1,21 @@
+[package]
+name = "ntr-sound"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+authors = ["The ndskit Authors"]
+description = "Pure Rust, zero-dependency model of the Nintendo DS (NITRO) sound hardware: 16 channels of PCM8/PCM16/IMA-ADPCM, PSG and noise, the mixer and the register file"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/jidoughost-tl/ntr-sound-rs"
+keywords = ["nds", "nitro", "audio", "synthesizer", "emulator"]
+categories = ["multimedia::audio", "emulators", "no-std"]
+
+[dependencies]
+
+[features]
+default = ["std"]
+std = ["alloc"]
+alloc = []
+
+[dev-dependencies]
