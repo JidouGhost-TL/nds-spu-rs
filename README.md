@@ -1,15 +1,15 @@
-# ntr-sound
+# nds-spu
 
 **Pure Rust, zero-dependency model of the Nintendo DS (NITRO) sound hardware: the register file, sixteen channel generators and the stereo mixer.**
 
 [![License](https://img.shields.io/badge/license-MIT%2FApache--2.0-blue.svg)](#license)
 [![no_std](https://img.shields.io/badge/no__std-compatible-success.svg)](#features)
 
-> **Looking for a ready-to-use CLI?** `ndskit audio render game.nds -o bgm.wav` plays NITRO-Composer sequences through this crate and the companion driver crate **nitro-snd**, as part of the **ndskit** toolkit.
+> **Looking for a ready-to-use CLI?** `ndskit audio render game.nds -o bgm.wav` plays NITRO-Composer sequences through this crate and the companion driver crate **nitro-sequencer**, as part of the **ndskit** toolkit.
 
-The DS has one sound unit on the sub-processor bus: sixteen channels that play signed 8-bit PCM, signed 16-bit PCM or IMA-ADPCM from memory (channels 8-13 can also play a PSG rectangle wave, channels 14-15 white noise), a left and a right mixer, master volume and two capture units. Every DS sound engine ends in the same registers at `0x04000400`. `ntr-sound` is that unit: a sound driver writes registers, `ntr-sound` turns them into PCM.
+The DS has one sound unit on the sub-processor bus: sixteen channels that play signed 8-bit PCM, signed 16-bit PCM or IMA-ADPCM from memory (channels 8-13 can also play a PSG rectangle wave, channels 14-15 white noise), a left and a right mixer, master volume and two capture units. Every DS sound engine ends in the same registers at `0x04000400`. `nds-spu` is that unit: a sound driver writes registers, `nds-spu` turns them into PCM.
 
-It is the hardware half of a DS audio renderer. The NitroSDK SND sequencer is emulated by **nitro-snd**; a game with its own engine, a recorded register stream or a test program can drive this crate directly.
+It is the hardware half of a DS audio renderer. The NitroSDK SND sequencer is emulated by **nitro-sequencer**; a game with its own engine, a recorded register stream or a test program can drive this crate directly.
 
 ---
 
@@ -28,7 +28,7 @@ It is the hardware half of a DS audio renderer. The NitroSDK SND sequencer is em
 ## Quickstart
 
 ```rust
-use ntr_sound::{regs, Hardware, Memory};
+use nds_spu::{regs, Hardware, Memory};
 
 let mut mem = Memory::new();
 let wave: Vec<u8> = (0..16).map(|i| (i * 8) as u8).collect();
@@ -53,7 +53,7 @@ hw.render(&mem, 512 * 64, &mut |l, r| out.push((l, r))); // 64 output samples
 | Part | Status | Source |
 | --- | --- | --- |
 | Register layout, fields, formats, channel/format restrictions | from the documentation | NITRO Programming Manual ch. 13; official `ioreg_SND.h` layout |
-| Busy flag of one-shot channels (timer-clock count, end after `PNT + LEN` words) | **exact by construction, shared with the golden harness** | manual timer clock; the nitro-snd golden gate depends on it |
+| Busy flag of one-shot channels (timer-clock count, end after `PNT + LEN` words) | **exact by construction, shared with the golden harness** | manual timer clock; the nitro-sequencer golden gate depends on it |
 | Sample-and-hold output, no interpolation | modelled | not documented |
 | Narrowing shifts in the mixer (truncation), pan law `127 - pan` / `pan` | modelled | bit widths from figure 13-7 only |
 | PSG duty pattern, noise generator (15-bit LFSR, `x^15 + x^14 + 1`, seed `0x7FFF`) | modelled | the manual gives the duty ratios, not the sequence; noise has "no configurable items" |

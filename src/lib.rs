@@ -1,4 +1,4 @@
-//! # ntr-sound
+//! # nds-spu
 //!
 //! Pure Rust, zero-dependency model of the **Nintendo DS (NITRO) sound hardware**: the
 //! register file at `0x04000400`, sixteen channel generators (signed 8-bit PCM, signed
@@ -6,7 +6,7 @@
 //! on channels 14-15), and the stereo mixer with master volume.
 //!
 //! It is the hardware half of a DS audio renderer: a sound driver (the NitroSDK SND
-//! sequencer in the companion crate `nitro-snd`, or any game's own engine, or a recorded
+//! sequencer in the companion crate `nitro-sequencer`, or any game's own engine, or a recorded
 //! register stream) writes registers; this crate turns them into PCM.
 //!
 //! ## Sources and accuracy
@@ -14,7 +14,7 @@
 //! - Register layout and fields: the official NITRO hardware definitions and the NITRO
 //!   Programming Manual, chapter 13 (formats, channel/format table, mixer, figure 13-7
 //!   bit widths).
-//! - **Exact** (used as ground truth by `nitro-snd`'s byte-exact gate): the register file
+//! - **Exact** (used as ground truth by `nitro-sequencer`'s byte-exact gate): the register file
 //!   as written and the busy flag of one-shot channels, counted in timer clocks
 //!   ([`Hardware::advance`]).
 //! - **Modelled, not verified against hardware** (no official description beyond the
@@ -26,7 +26,7 @@
 //! ## Quickstart
 //!
 //! ```rust
-//! use ntr_sound::{Hardware, Memory, regs};
+//! use nds_spu::{Hardware, Memory, regs};
 //!
 //! // a 16-sample PCM8 ramp at 0x02000000, looped
 //! let mut mem = Memory::new();

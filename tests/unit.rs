@@ -1,6 +1,6 @@
 //! Unit tests of the hardware model on synthetic inputs.
 
-use ntr_sound::{regs, AdpcmState, Hardware, Memory, OUTPUT_PERIOD};
+use nds_spu::{regs, AdpcmState, Hardware, Memory, OUTPUT_PERIOD};
 
 fn start(hw: &mut Hardware, ch: u32, cnt: u32, sad: u32, tmr: u16, pnt: u16, len: u32) {
     let a = regs::BASE + ch * 16;
