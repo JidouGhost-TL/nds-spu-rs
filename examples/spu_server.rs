@@ -11,13 +11,23 @@
 //! * `{"write":{"addr":A,"size":1|2|4,"value":V}}` -> `{"ok":true}` (`Hardware::write8/16/32`, `A` absolute)
 //! * `{"advance":{"clocks":N}}` -> `{"ok":true}` (`Hardware::advance`, timer clocks)
 //! * `{"regs":true}` -> `{"regs":"<0x120-byte hex dump>"}` (`Hardware::registers()`, exactly as stored)
+//! * `{"map":{"addr":A,"path":"P"}}` -> `{"ok":true,"bytes":N}`: map file `P`'s bytes at bus address `A`
+//!   (e.g. a main-RAM snapshot), the memory `render` reads sample data from and capture writes into
+//! * `{"mem_write":{"addr":A,"size":1|2|4,"value":V}}` -> `{"ok":true}`: mirror one CPU store into that
+//!   memory (e.g. the ARM7 code clearing a capture buffer)
+//! * `{"render":{"clocks":N}}` -> `{"ok":true}`: like `advance`, but through
+//!   `Hardware::render_with_capture` -- the same busy-flag counting, plus mixed output samples (every
+//!   `OUTPUT_PERIOD` timer clocks, 32,728 Hz) appended to an internal buffer and both capture units
+//!   writing into the mapped memory
+//! * `{"wav":{"path":"P"}}` -> `{"ok":true,"frames":N}`: write every rendered sample so far as a 16-bit
+//!   stereo WAV (header rate 32,728 Hz)
 //! * anything else -> `{"ok":false,"error":"..."}` (stream continues; a malformed line is not fatal)
 //!
 //! `spu_server` (no arguments; reads until EOF)
 
 use std::io::{BufRead, Write};
 
-use nds_spu::Hardware;
+use nds_spu::{Hardware, Memory};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -35,8 +45,41 @@ fn field_u32(line: &str, key: &str) -> Option<u32> {
     rest[..end].parse().ok()
 }
 
+fn field_str(line: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\":");
+    let i = line.find(&pat)? + pat.len();
+    let rest = line[i..].trim_start().strip_prefix('"')?;
+    let end = rest.find('"')?;
+    Some(rest[..end].to_string())
+}
+
+fn write_wav(path: &str, samples: &[(i16, i16)]) -> std::io::Result<()> {
+    let rate = nds_spu::OUTPUT_RATE_HZ;
+    let data_len = (samples.len() * 4) as u32;
+    let mut b = Vec::with_capacity(44 + data_len as usize);
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(36 + data_len).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&2u16.to_le_bytes());
+    b.extend_from_slice(&rate.to_le_bytes());
+    b.extend_from_slice(&(rate * 4).to_le_bytes());
+    b.extend_from_slice(&4u16.to_le_bytes());
+    b.extend_from_slice(&16u16.to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data_len.to_le_bytes());
+    for (l, r) in samples {
+        b.extend_from_slice(&l.to_le_bytes());
+        b.extend_from_slice(&r.to_le_bytes());
+    }
+    std::fs::write(path, b)
+}
+
 fn main() {
     let mut hw = Hardware::new();
+    let mut mem = Memory::new();
+    let mut rendered: Vec<(i16, i16)> = Vec::new();
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -75,6 +118,47 @@ fn main() {
                     "{\"ok\":true}".to_string()
                 }
                 None => "{\"ok\":false,\"error\":\"bad advance\"}".to_string(),
+            }
+        } else if line.contains("\"map\"") {
+            match (field_u32(&line, "addr"), field_str(&line, "path")) {
+                (Some(addr), Some(path)) => match std::fs::read(&path) {
+                    Ok(bytes) => {
+                        mem.map(addr, &bytes);
+                        format!("{{\"ok\":true,\"bytes\":{}}}", bytes.len())
+                    }
+                    Err(e) => format!("{{\"ok\":false,\"error\":\"read {path}: {e}\"}}"),
+                },
+                _ => "{\"ok\":false,\"error\":\"bad map\"}".to_string(),
+            }
+        } else if line.contains("\"mem_write\"") {
+            match (
+                field_u32(&line, "addr"),
+                field_u32(&line, "size"),
+                field_u32(&line, "value"),
+            ) {
+                (Some(addr), Some(size @ (1 | 2 | 4)), Some(value)) => {
+                    for i in 0..size {
+                        mem.write8(addr.wrapping_add(i), (value >> (8 * i)) as u8);
+                    }
+                    "{\"ok\":true}".to_string()
+                }
+                _ => "{\"ok\":false,\"error\":\"bad mem_write\"}".to_string(),
+            }
+        } else if line.contains("\"render\"") {
+            match field_u32(&line, "clocks") {
+                Some(clocks) => {
+                    hw.render_with_capture(&mut mem, clocks, &mut |l, r| rendered.push((l, r)));
+                    "{\"ok\":true}".to_string()
+                }
+                None => "{\"ok\":false,\"error\":\"bad render\"}".to_string(),
+            }
+        } else if line.contains("\"wav\"") {
+            match field_str(&line, "path") {
+                Some(path) => match write_wav(&path, &rendered) {
+                    Ok(()) => format!("{{\"ok\":true,\"frames\":{}}}", rendered.len()),
+                    Err(e) => format!("{{\"ok\":false,\"error\":\"write {path}: {e}\"}}"),
+                },
+                None => "{\"ok\":false,\"error\":\"bad wav\"}".to_string(),
             }
         } else if line.contains("\"regs\"") {
             format!("{{\"regs\":\"{}\"}}", hex(hw.registers()))

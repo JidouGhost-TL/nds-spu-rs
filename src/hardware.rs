@@ -49,14 +49,18 @@ pub struct Channel {
 
 /// State of one sound capture unit ([`Hardware::render_with_capture`]).
 ///
-/// There is no capture-rate register in the official layout (manual 13.1.5 only says the
-/// sampling frequency "can be set up to 1.04876 MHz"); this model samples a capture once
-/// per mixer output sample ([`OUTPUT_PERIOD`], ~32.7 kHz), the only rate the register file
-/// actually drives.
+/// Capture 0 is clocked by channel 1's timer and capture 1 by channel 3's: the official
+/// `SND_SetupCapture` reference says the capture frequency is set with the corresponding
+/// channel's timer ("タイマーはチャンネル1と共通です" / "...チャンネル3と共通です"). Each
+/// timer period (`0x10000 - SOUNDxTMR` timer clocks, counted from the capture's own
+/// enable) the unit samples its source as it is at that instant. Where in the mixer the
+/// source is tapped (pre/post master volume) is still our own choice, see the README.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Capture {
-    /// Words written since the capture started (wraps to 0 on loop).
+    /// Samples written since the capture started (wraps to 0 on loop).
     pub position: u32,
+    /// Timer clocks since the last capture sample.
+    pub phase: u32,
 }
 
 /// The DS sound unit.
@@ -366,7 +370,13 @@ impl Hardware {
         out: &mut dyn FnMut(i16, i16),
     ) {
         while clocks > 0 {
-            let step = clocks.min(OUTPUT_PERIOD - self.mixer_phase);
+            let mut step = clocks.min(OUTPUT_PERIOD - self.mixer_phase);
+            for cap in 0..2 {
+                if self.capture_enabled(cap) {
+                    let period = self.period(1 + 2 * cap);
+                    step = step.min(period.saturating_sub(self.captures[cap].phase).max(1));
+                }
+            }
             for ch in 0..regs::CHANNELS {
                 if self.busy(ch) {
                     self.step_channel(&*bus, ch, step);
@@ -374,53 +384,63 @@ impl Hardware {
             }
             clocks -= step;
             self.mixer_phase += step;
+            let mut stage = None;
+            for cap in 0..2 {
+                if !self.capture_enabled(cap) {
+                    continue;
+                }
+                self.captures[cap].phase += step;
+                if self.captures[cap].phase >= self.period(1 + 2 * cap) {
+                    self.captures[cap].phase = 0;
+                    if stage.is_none() {
+                        stage = Some(self.stage());
+                    }
+                    if let Some(st) = stage.as_ref() {
+                        self.step_capture(cap, st, bus);
+                    }
+                }
+            }
             if self.mixer_phase == OUTPUT_PERIOD {
                 self.mixer_phase = 0;
                 let stage = self.stage();
                 let (l, r) = self.output(&stage);
-                self.step_captures(&stage, bus);
                 out(l, r);
             }
         }
     }
 
-    /// Advance the two capture units by one output sample (called at [`OUTPUT_PERIOD`]
-    /// cadence from [`Hardware::render_with_capture`]).
-    fn step_captures<B: BusMut + ?Sized>(&mut self, stage: &MixStage, bus: &mut B) {
-        for cap in 0..2 {
-            if !self.capture_enabled(cap) {
-                continue;
-            }
-            let cnt = self.cap_cnt(cap);
-            let pcm16 = cnt & regs::CAPCNT_FORMAT_PCM16 != 0;
-            let loops = cnt & regs::CAPCNT_REPEAT_LOOP != 0;
-            let from_channel = cnt & regs::CAPCNT_SOURCE_CHANNEL != 0;
-            let sample = if from_channel {
-                stage.channel_adder(cap)
+    /// Write one sample of capture unit `cap` (called each time its timer fires, from
+    /// [`Hardware::render_with_capture`]).
+    fn step_capture<B: BusMut + ?Sized>(&mut self, cap: usize, stage: &MixStage, bus: &mut B) {
+        let cnt = self.cap_cnt(cap);
+        let pcm16 = cnt & regs::CAPCNT_FORMAT_PCM8 == 0;
+        let loops = cnt & regs::CAPCNT_ONE_SHOT == 0;
+        let from_channel = cnt & regs::CAPCNT_SOURCE_CHANNEL != 0;
+        let sample = if from_channel {
+            stage.channel_adder(cap)
+        } else {
+            stage.mixer_side(cap)
+        };
+        let dad_addr = regs::SNDCAP0DAD + cap as u32 * 8;
+        let len_addr = regs::SNDCAP0LEN + cap as u32 * 8;
+        let dad = self.read32(dad_addr) & 0x07FF_FFFC;
+        let len_words = u32::from(self.read16(len_addr)).max(1);
+        let total = len_words * if pcm16 { 2 } else { 4 };
+        let pos = self.captures[cap].position;
+        if pcm16 {
+            bus.write16(dad.wrapping_add(pos * 2), sample as u16);
+        } else {
+            bus.write8(dad.wrapping_add(pos), (sample >> 8) as u8);
+        }
+        let next = pos + 1;
+        if next >= total {
+            if loops {
+                self.captures[cap].position = 0;
             } else {
-                stage.mixer_side(cap)
-            };
-            let dad_addr = regs::SNDCAP0DAD + cap as u32 * 8;
-            let len_addr = regs::SNDCAP0LEN + cap as u32 * 8;
-            let dad = self.read32(dad_addr) & 0x07FF_FFFC;
-            let len_words = u32::from(self.read16(len_addr)).max(1);
-            let total = len_words * if pcm16 { 2 } else { 4 };
-            let pos = self.captures[cap].position;
-            if pcm16 {
-                bus.write16(dad.wrapping_add(pos * 2), sample as u16);
-            } else {
-                bus.write8(dad.wrapping_add(pos), (sample >> 8) as u8);
+                self.stop_capture_at_end(cap);
             }
-            let next = pos + 1;
-            if next >= total {
-                if loops {
-                    self.captures[cap].position = 0;
-                } else {
-                    self.stop_capture_at_end(cap);
-                }
-            } else {
-                self.captures[cap].position = next;
-            }
+        } else {
+            self.captures[cap].position = next;
         }
     }
 

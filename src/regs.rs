@@ -87,10 +87,18 @@ pub const SOUNDCNT_ENABLE: u16 = 1 << 15;
 /// `SNDCAP0CNT` / `SNDCAP1CNT` enable (also the busy flag: cleared by hardware when a
 /// one-shot capture reaches `SNDCAPxLEN`), bit 7.
 pub const CAPCNT_ENABLE: u8 = 1 << 7;
-/// `SNDCAP0CNT` / `SNDCAP1CNT` data format (`0` PCM8, `1` PCM16), bit 3.
-pub const CAPCNT_FORMAT_PCM16: u8 = 1 << 3;
-/// `SNDCAP0CNT` / `SNDCAP1CNT` repeat (`0` one-shot, `1` loop back to `SNDCAPxDAD`), bit 2.
-pub const CAPCNT_REPEAT_LOOP: u8 = 1 << 2;
+/// `SNDCAP0CNT` / `SNDCAP1CNT` data format, bit 3: `0` PCM16, `1` PCM8. The polarity
+/// follows the official `SNDCaptureFormat` enum (`SND_CAPTURE_FORMAT_PCM16` = 0,
+/// `SND_CAPTURE_FORMAT_PCM8` = 1, `nitro/snd/common/capture.h`) together with our own
+/// decompile of a retail `SND_SetupCapture` (A22E's ARM7, `0x037ff504`), which writes
+/// `out | format << 3 | (loopFlag == 0) << 2 | in << 1`. An earlier version of this crate
+/// had both this bit and [`CAPCNT_ONE_SHOT`] inverted.
+pub const CAPCNT_FORMAT_PCM8: u8 = 1 << 3;
+/// `SNDCAP0CNT` / `SNDCAP1CNT` repeat, bit 2: `0` loop back to `SNDCAPxDAD`, `1` one-shot
+/// (stop and clear the enable bit after `SNDCAPxLEN` words). Same sources as
+/// [`CAPCNT_FORMAT_PCM8`]: `SND_CAPTURE_REPEAT_YES` = 0, and the retail setup function
+/// stores `loopFlag == 0` here.
+pub const CAPCNT_ONE_SHOT: u8 = 1 << 2;
 /// `SNDCAP0CNT` / `SNDCAP1CNT` capture source (named `IN` in the official register
 /// layout): `0` the left (capture 0) / right (capture 1) mixer output, `1` channel 0's
 /// (capture 0) / channel 2's (capture 1) own output, added with channel 1 / 3 when

@@ -276,11 +276,14 @@ fn capture0_writes_pcm16_from_the_mixer_and_stops() {
     let mut hw = Hardware::new();
     hw.write16(regs::SOUNDCNT, soundcnt(127));
     start(&mut hw, 0, 0x7F | 1 << 27, 0x0200_0000, 0xFE00, 0, 1);
+    // capture 0 runs on channel 1's timer (official SND_SetupCapture reference); one
+    // capture sample per output sample here
+    hw.write16(regs::BASE + regs::CHANNEL_STRIDE + regs::TMR, 0xFE00);
     hw.write32(regs::SNDCAP0DAD, 0x0300_0000);
     hw.write16(regs::SNDCAP0LEN, 2); // 2 words = 4 PCM16 samples
     hw.write8(
         regs::SNDCAP0CNT,
-        regs::CAPCNT_ENABLE | regs::CAPCNT_FORMAT_PCM16,
+        regs::CAPCNT_ENABLE | regs::CAPCNT_ONE_SHOT,
     );
     assert!(hw.capture_enabled(0));
     let mut out = Vec::new();
@@ -314,7 +317,7 @@ fn capture1_loops_from_the_channel_adder() {
     hw.write16(regs::SNDCAP1LEN, 1); // 1 word = 4 PCM8 samples
     hw.write8(
         regs::SNDCAP1CNT,
-        regs::CAPCNT_ENABLE | regs::CAPCNT_REPEAT_LOOP | regs::CAPCNT_SOURCE_CHANNEL,
+        regs::CAPCNT_ENABLE | regs::CAPCNT_FORMAT_PCM8 | regs::CAPCNT_SOURCE_CHANNEL,
     );
     hw.render_with_capture(&mut mem, OUTPUT_PERIOD * 6, &mut |_, _| {});
     assert!(hw.capture_enabled(1), "a looping capture must keep running");
