@@ -1,7 +1,7 @@
 //! The sound unit: register file, 16 channel generators and the mixer.
 
 use crate::adpcm::AdpcmState;
-use crate::bus::Bus;
+use crate::bus::{Bus, BusMut};
 use crate::regs::{self, Format, Repeat};
 
 /// Bus clock of the sub-processor side in Hz (NITRO Programming Manual, system clocks).
@@ -47,6 +47,18 @@ pub struct Channel {
     pub lfsr: u16,
 }
 
+/// State of one sound capture unit ([`Hardware::render_with_capture`]).
+///
+/// There is no capture-rate register in the official layout (manual 13.1.5 only says the
+/// sampling frequency "can be set up to 1.04876 MHz"); this model samples a capture once
+/// per mixer output sample ([`OUTPUT_PERIOD`], ~32.7 kHz), the only rate the register file
+/// actually drives.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Capture {
+    /// Words written since the capture started (wraps to 0 on loop).
+    pub position: u32,
+}
+
 /// The DS sound unit.
 ///
 /// Registers are written with [`Hardware::write8`] / [`Hardware::write16`] /
@@ -59,6 +71,7 @@ pub struct Channel {
 pub struct Hardware {
     regs: [u8; regs::LEN],
     channels: [Channel; regs::CHANNELS],
+    captures: [Capture; 2],
     /// Timer clocks since the last output sample.
     mixer_phase: u32,
     /// Register writes since the last [`Hardware::take_writes`], when logging is on.
@@ -99,10 +112,26 @@ impl Hardware {
         Self {
             regs: [0; regs::LEN],
             channels: [Channel::default(); regs::CHANNELS],
+            captures: [Capture::default(); 2],
             mixer_phase: 0,
             #[cfg(feature = "alloc")]
             log: None,
         }
+    }
+
+    /// State of capture unit `cap` (0 or 1).
+    pub fn capture(&self, cap: usize) -> &Capture {
+        &self.captures[cap]
+    }
+
+    /// `SNDCAPxCNT` of a capture unit (0 or 1).
+    fn cap_cnt(&self, cap: usize) -> u8 {
+        self.read8(regs::SNDCAP0CNT + cap as u32)
+    }
+
+    /// Whether capture unit `cap` is running.
+    pub fn capture_enabled(&self, cap: usize) -> bool {
+        self.cap_cnt(cap) & regs::CAPCNT_ENABLE != 0
     }
 
     /// Start (or stop) logging register writes, e.g. to replay them on other hardware.
@@ -205,6 +234,15 @@ impl Hardware {
             }
             return;
         }
+        if o == 0x108 || o == 0x109 {
+            let cap = o - 0x108;
+            let was = self.regs[o] & regs::CAPCNT_ENABLE != 0;
+            self.regs[o] = value;
+            if value & regs::CAPCNT_ENABLE != 0 && !was {
+                self.captures[cap] = Capture::default();
+            }
+            return;
+        }
         self.regs[o] = value;
     }
 
@@ -285,6 +323,11 @@ impl Hardware {
         c.sample = 0;
     }
 
+    fn stop_capture_at_end(&mut self, cap: usize) {
+        self.regs[0x108 + cap] &= !regs::CAPCNT_ENABLE;
+        self.captures[cap] = Capture::default();
+    }
+
     /// Advance by `clocks` timer clocks, calling `out(left, right)` for every output sample
     /// that falls in the interval (every [`OUTPUT_PERIOD`] clocks; the phase carries over
     /// between calls). Sample data is read through `bus`.
@@ -307,6 +350,76 @@ impl Hardware {
                 self.mixer_phase = 0;
                 let (l, r) = self.mix();
                 out(l, r);
+            }
+        }
+    }
+
+    /// Like [`Hardware::render`], and also runs the two sound capture units
+    /// ([`Hardware::capture`]), writing into `bus` every output sample the same way the
+    /// real hardware writes captured samples into memory. A separate method, rather than a
+    /// capture-capable `bus` parameter on `render`, so a caller that never uses capture (as
+    /// `nitro-sequencer` does not) keeps using an immutable `Bus`.
+    pub fn render_with_capture<B: BusMut + ?Sized>(
+        &mut self,
+        bus: &mut B,
+        mut clocks: u32,
+        out: &mut dyn FnMut(i16, i16),
+    ) {
+        while clocks > 0 {
+            let step = clocks.min(OUTPUT_PERIOD - self.mixer_phase);
+            for ch in 0..regs::CHANNELS {
+                if self.busy(ch) {
+                    self.step_channel(&*bus, ch, step);
+                }
+            }
+            clocks -= step;
+            self.mixer_phase += step;
+            if self.mixer_phase == OUTPUT_PERIOD {
+                self.mixer_phase = 0;
+                let stage = self.stage();
+                let (l, r) = self.output(&stage);
+                self.step_captures(&stage, bus);
+                out(l, r);
+            }
+        }
+    }
+
+    /// Advance the two capture units by one output sample (called at [`OUTPUT_PERIOD`]
+    /// cadence from [`Hardware::render_with_capture`]).
+    fn step_captures<B: BusMut + ?Sized>(&mut self, stage: &MixStage, bus: &mut B) {
+        for cap in 0..2 {
+            if !self.capture_enabled(cap) {
+                continue;
+            }
+            let cnt = self.cap_cnt(cap);
+            let pcm16 = cnt & regs::CAPCNT_FORMAT_PCM16 != 0;
+            let loops = cnt & regs::CAPCNT_REPEAT_LOOP != 0;
+            let from_channel = cnt & regs::CAPCNT_SOURCE_CHANNEL != 0;
+            let sample = if from_channel {
+                stage.channel_adder(cap)
+            } else {
+                stage.mixer_side(cap)
+            };
+            let dad_addr = regs::SNDCAP0DAD + cap as u32 * 8;
+            let len_addr = regs::SNDCAP0LEN + cap as u32 * 8;
+            let dad = self.read32(dad_addr) & 0x07FF_FFFC;
+            let len_words = u32::from(self.read16(len_addr)).max(1);
+            let total = len_words * if pcm16 { 2 } else { 4 };
+            let pos = self.captures[cap].position;
+            if pcm16 {
+                bus.write16(dad.wrapping_add(pos * 2), sample as u16);
+            } else {
+                bus.write8(dad.wrapping_add(pos), (sample >> 8) as u8);
+            }
+            let next = pos + 1;
+            if next >= total {
+                if loops {
+                    self.captures[cap].position = 0;
+                } else {
+                    self.stop_capture_at_end(cap);
+                }
+            } else {
+                self.captures[cap].position = next;
             }
         }
     }
@@ -384,6 +497,10 @@ impl Hardware {
             Format::PsgNoise => {
                 let c = &mut self.channels[ch];
                 if (8..14).contains(&ch) {
+                    // Manual table 13-1 names 7 ratios for the 3-bit duty field, 12.5%
+                    // (duty 0) through 87.5% (duty 6) in 12.5% steps; value 7 has no
+                    // listed waveform. Modelled the same as 6 (87.5%), as the duty-cycle
+                    // PSGs of other machines with one extra encoding do.
                     let duty = (cnt >> regs::CNT_DUTY_SHIFT) & 7;
                     let step = (pos & 7) as u8;
                     c.psg_step = step;
@@ -411,32 +528,163 @@ impl Hardware {
         }
     }
 
-    /// One output sample from the current channel samples. Bit widths follow the NITRO
-    /// Programming Manual, figure 13-7: the 16-bit sample enters the volume stage as 20
-    /// bits (`<< 4`, then the data shift), leaves it as 27 bits (x volume 0-127), the pan
-    /// stage keeps 24 bits (x pan factor 0-127, `>> 10`), the mixer sums to 28 bits and the
-    /// master volume (x 0-127) brings the sum to 16 bits (`>> 19`). Arithmetic shifts
-    /// (truncation) are assumed at every narrowing.
-    pub fn mix(&self) -> (i16, i16) {
-        let sc = self.soundcnt();
-        if sc & regs::SOUNDCNT_ENABLE == 0 {
+    /// A channel's pan-stage output (figure 13-7): `(0, 0)` when not busy, otherwise
+    /// `(left, right)` with the 16-bit sample entered as 20 bits (`<< 4`, then the data
+    /// shift), left as 27 bits (x volume 0-127), and split by the pan stage to 24 bits (x
+    /// pan factor 0-127, `>> 10`).
+    fn channel_pan(&self, ch: usize) -> (i64, i64) {
+        if !self.busy(ch) {
             return (0, 0);
         }
-        let master = i64::from(sc & regs::SOUNDCNT_VOLUME_MASK);
-        let (mut l, mut r) = (0i64, 0i64);
-        for ch in 0..regs::CHANNELS {
-            if !self.busy(ch) {
-                continue;
-            }
-            let cnt = self.cnt(ch);
-            let s20 = (i64::from(self.channels[ch].sample) << 4)
-                >> regs::DATA_SHIFT[((cnt >> regs::CNT_SHIFT_SHIFT) & 3) as usize];
-            let s27 = s20 * i64::from(cnt & regs::CNT_VOLUME_MASK);
-            let pan = i64::from((cnt >> regs::CNT_PAN_SHIFT) & 0x7F);
-            l += (s27 * (127 - pan)) >> 10;
-            r += (s27 * pan) >> 10;
+        let cnt = self.cnt(ch);
+        let s20 = (i64::from(self.channels[ch].sample) << 4)
+            >> regs::DATA_SHIFT[((cnt >> regs::CNT_SHIFT_SHIFT) & 3) as usize];
+        let s27 = s20 * i64::from(cnt & regs::CNT_VOLUME_MASK);
+        let pan = i64::from((cnt >> regs::CNT_PAN_SHIFT) & 0x7F);
+        ((s27 * (127 - pan)) >> 10, (s27 * pan) >> 10)
+    }
+
+    /// Everything [`Hardware::mix`] and the capture units need from one output sample's
+    /// worth of channel state, computed once per sample and shared by both.
+    fn stage(&self) -> MixStage {
+        let sc = self.soundcnt();
+        let (mut rest_l, mut rest_r) = (0i64, 0i64);
+        for ch in 4..regs::CHANNELS {
+            let (l, r) = self.channel_pan(ch);
+            rest_l += l;
+            rest_r += r;
         }
+        MixStage {
+            enabled: sc & regs::SOUNDCNT_ENABLE != 0,
+            master: i64::from(sc & regs::SOUNDCNT_VOLUME_MASK),
+            mix_ch1: sc & regs::SOUNDCNT_MIX_CH1 != 0,
+            mix_ch3: sc & regs::SOUNDCNT_MIX_CH3 != 0,
+            lout: (sc >> regs::SOUNDCNT_LOUT_SHIFT) & 3,
+            rout: (sc >> regs::SOUNDCNT_ROUT_SHIFT) & 3,
+            pan: [
+                self.channel_pan(0),
+                self.channel_pan(1),
+                self.channel_pan(2),
+                self.channel_pan(3),
+            ],
+            rest_l,
+            rest_r,
+        }
+    }
+
+    /// The final stereo output for one `stage()`: the mixer sum (channels 0 and 2 always,
+    /// channels 1 and 3 added only outside channel-addition mode, manual table 13-3), or,
+    /// per [`regs::SOUNDCNT_LOUT_SHIFT`] / [`regs::SOUNDCNT_ROUT_SHIFT`], channel 1's or
+    /// channel 3's own pan-stage output bypassing the mixer (manual "Caution 1": the
+    /// switches around channels 1 and 3's pan blocks are always wired to the final-step
+    /// output selectors, whatever the channel-addition bits say), then the master volume
+    /// (x 0-127, `>> 19`) and the same arithmetic-shift (truncating) narrowing as before.
+    fn output(&self, s: &MixStage) -> (i16, i16) {
+        if !s.enabled {
+            return (0, 0);
+        }
+        let (mixer_l, mixer_r) = s.mixer_sum();
+        let (c1l, c1r) = s.pan[1];
+        let (c3l, c3r) = s.pan[3];
+        let final_l = match s.lout {
+            0 => mixer_l,
+            1 => c1l,
+            2 => c3l,
+            _ => c1l + c3l,
+        };
+        let final_r = match s.rout {
+            0 => mixer_r,
+            1 => c1r,
+            2 => c3r,
+            _ => c1r + c3r,
+        };
         let clamp = |v: i64| v.clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-        (clamp((l * master) >> 19), clamp((r * master) >> 19))
+        (
+            clamp((final_l * s.master) >> 19),
+            clamp((final_r * s.master) >> 19),
+        )
+    }
+
+    /// One output sample from the current channel samples (figure 13-7's full signal
+    /// path), including the final-step output selector and channel-addition mode. See
+    /// [`Hardware::render_with_capture`] for the sound capture units, which read the same
+    /// per-sample values.
+    pub fn mix(&self) -> (i16, i16) {
+        self.output(&self.stage())
+    }
+}
+
+/// Per-output-sample values [`Hardware::mix`] and the capture units both read; see
+/// [`Hardware::stage`].
+struct MixStage {
+    enabled: bool,
+    master: i64,
+    mix_ch1: bool,
+    mix_ch3: bool,
+    lout: u16,
+    rout: u16,
+    /// Channels 0-3's own pan-stage `(left, right)` output, individually, since the
+    /// final-step selector and the capture "channel adder" can each read them directly.
+    pan: [(i64, i64); 4],
+    /// The mixer sum of channels 4-15 (no bypass option for those).
+    rest_l: i64,
+    rest_r: i64,
+}
+
+impl MixStage {
+    /// The main stereo mixer sum before the master volume stage (figure 13-7's 28-bit
+    /// sum).
+    fn mixer_sum(&self) -> (i64, i64) {
+        let (c0l, c0r) = self.pan[0];
+        let (c1l, c1r) = self.pan[1];
+        let (c2l, c2r) = self.pan[2];
+        let (c3l, c3r) = self.pan[3];
+        let mut l = c0l + c2l + self.rest_l;
+        let mut r = c0r + c2r + self.rest_r;
+        if !self.mix_ch1 {
+            l += c1l;
+            r += c1r;
+        }
+        if !self.mix_ch3 {
+            l += c3l;
+            r += c3r;
+        }
+        (l, r)
+    }
+
+    /// What a capture unit reads with `IN` ([`regs::CAPCNT_SOURCE_CHANNEL`]) clear: the
+    /// mixer sum before the master volume stage (manual 13.1.5's "output from the left
+    /// mixer" for capture 0, "the right mixer" for capture 1), clamped to 16 bits the same
+    /// way the final output is. The manual we have does not say whether the tap is before
+    /// or after master volume; modelled before, since the capture branch is drawn ahead of
+    /// the "Master Volume" blocks in figure 13-4.
+    fn mixer_side(&self, cap: usize) -> i16 {
+        let (l, r) = self.mixer_sum();
+        (if cap == 0 { l } else { r }).clamp(i16::MIN as i64, i16::MAX as i64) as i16
+    }
+
+    /// What a capture unit reads with `IN` set: channel 0's own pan-stage output for
+    /// capture 0 (channel 2's for capture 1), added with channel 1 (channel 3) when
+    /// [`regs::SOUNDCNT_MIX_CH1`] / [`regs::SOUNDCNT_MIX_CH3`] is set -- the manual's
+    /// "output from channel 0" (13.1.5) and "Channel Addition and Capture Configuration"
+    /// (13.2.2, table 13-3). Which side (left or right) of that channel's pan split is
+    /// read is not documented; modelled as the same side `mixer_side` uses for that unit.
+    fn channel_adder(&self, cap: usize) -> i16 {
+        let v = if cap == 0 {
+            let base = self.pan[0].0;
+            if self.mix_ch1 {
+                base + self.pan[1].0
+            } else {
+                base
+            }
+        } else {
+            let base = self.pan[2].1;
+            if self.mix_ch3 {
+                base + self.pan[3].1
+            } else {
+                base
+            }
+        };
+        v.clamp(i16::MIN as i64, i16::MAX as i64) as i16
     }
 }

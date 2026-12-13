@@ -31,12 +31,18 @@ pub const LEN_REG: u32 = 0xC;
 pub const SOUNDCNT: u32 = 0x0400_0500;
 /// `SOUNDBIAS` address.
 pub const SOUNDBIAS: u32 = 0x0400_0504;
-/// `SNDCAP0CNT` address (capture 1 follows at +1).
+/// `SNDCAP0CNT` address.
 pub const SNDCAP0CNT: u32 = 0x0400_0508;
-/// `SNDCAP0DAD` address (capture 1 at +8).
+/// `SNDCAP1CNT` address.
+pub const SNDCAP1CNT: u32 = 0x0400_0509;
+/// `SNDCAP0DAD` address.
 pub const SNDCAP0DAD: u32 = 0x0400_0510;
-/// `SNDCAP0LEN` address (capture 1 at +8).
+/// `SNDCAP0LEN` address.
 pub const SNDCAP0LEN: u32 = 0x0400_0514;
+/// `SNDCAP1DAD` address.
+pub const SNDCAP1DAD: u32 = 0x0400_0518;
+/// `SNDCAP1LEN` address.
+pub const SNDCAP1LEN: u32 = 0x0400_051C;
 
 /// `SOUNDxCNT` volume (`0..=127`), bits 0-6.
 pub const CNT_VOLUME_MASK: u32 = 0x7F;
@@ -57,8 +63,44 @@ pub const CNT_START: u32 = 1 << 31;
 
 /// `SOUNDCNT` master volume (`0..=127`), bits 0-6.
 pub const SOUNDCNT_VOLUME_MASK: u16 = 0x7F;
+/// `SOUNDCNT` final-step output selector, left side (`0` mixer, `1` channel 1, `2`
+/// channel 3, `3` channel 1 + channel 3; NITRO Programming Manual 13.2.2, figure 13-4 and
+/// the "Caution 1/2" text), bits 8-9.
+pub const SOUNDCNT_LOUT_SHIFT: u16 = 8;
+/// Mask of [`SOUNDCNT_LOUT_SHIFT`].
+pub const SOUNDCNT_LOUT_MASK: u16 = 0x0300;
+/// `SOUNDCNT` final-step output selector, right side (same encoding as
+/// [`SOUNDCNT_LOUT_SHIFT`]), bits 10-11.
+pub const SOUNDCNT_ROUT_SHIFT: u16 = 10;
+/// Mask of [`SOUNDCNT_ROUT_SHIFT`].
+pub const SOUNDCNT_ROUT_MASK: u16 = 0x0C00;
+/// `SOUNDCNT` channel 1 addition mode: channel 1's pan-stage output stops feeding the
+/// mixer and is added to channel 0's instead (the "channel adder", manual Table 13-3 /
+/// Caution 2-3), bit 12.
+pub const SOUNDCNT_MIX_CH1: u16 = 1 << 12;
+/// `SOUNDCNT` channel 3 addition mode, channel 3 into channel 2 (same as
+/// [`SOUNDCNT_MIX_CH1`]), bit 13.
+pub const SOUNDCNT_MIX_CH3: u16 = 1 << 13;
 /// `SOUNDCNT` master enable, bit 15.
 pub const SOUNDCNT_ENABLE: u16 = 1 << 15;
+
+/// `SNDCAP0CNT` / `SNDCAP1CNT` enable (also the busy flag: cleared by hardware when a
+/// one-shot capture reaches `SNDCAPxLEN`), bit 7.
+pub const CAPCNT_ENABLE: u8 = 1 << 7;
+/// `SNDCAP0CNT` / `SNDCAP1CNT` data format (`0` PCM8, `1` PCM16), bit 3.
+pub const CAPCNT_FORMAT_PCM16: u8 = 1 << 3;
+/// `SNDCAP0CNT` / `SNDCAP1CNT` repeat (`0` one-shot, `1` loop back to `SNDCAPxDAD`), bit 2.
+pub const CAPCNT_REPEAT_LOOP: u8 = 1 << 2;
+/// `SNDCAP0CNT` / `SNDCAP1CNT` capture source (named `IN` in the official register
+/// layout): `0` the left (capture 0) / right (capture 1) mixer output, `1` channel 0's
+/// (capture 0) / channel 2's (capture 1) own output, added with channel 1 / 3 when
+/// [`SOUNDCNT_MIX_CH1`] / [`SOUNDCNT_MIX_CH3`] is set (manual 13.1.5 and 13.2.2's "Channel
+/// Addition and Capture Configuration"), bit 1.
+pub const CAPCNT_SOURCE_CHANNEL: u8 = 1 << 1;
+/// `SNDCAP0CNT` / `SNDCAP1CNT` bit 0 (named `OUT` in the official register layout). No
+/// textual description of this bit survives in the manual we have; it is stored but has no
+/// modelled effect here.
+pub const CAPCNT_OUT_UNDOCUMENTED: u8 = 1 << 0;
 
 /// Data shift (volume divider) in bits for the 2-bit `SOUNDxCNT` field: 0, 1, 2 and 4.
 pub const DATA_SHIFT: [u32; 4] = [0, 1, 2, 4];

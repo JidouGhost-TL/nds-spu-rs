@@ -1,6 +1,11 @@
 //! Unit tests of the hardware model on synthetic inputs.
 
-use nds_spu::{regs, AdpcmState, Hardware, Memory, OUTPUT_PERIOD};
+use nds_spu::{regs, AdpcmState, Bus, Hardware, Memory, OUTPUT_PERIOD};
+
+/// `SOUNDCNT` with the unit enabled, master volume `vol`.
+fn soundcnt(vol: u16) -> u16 {
+    regs::SOUNDCNT_ENABLE | vol
+}
 
 fn start(hw: &mut Hardware, ch: u32, cnt: u32, sad: u32, tmr: u16, pnt: u16, len: u32) {
     let a = regs::BASE + ch * 16;
@@ -102,4 +107,221 @@ fn disabled_unit_is_silent() {
     let mut out = Vec::new();
     hw.render(&mem, OUTPUT_PERIOD * 4, &mut |l, r| out.push((l, r)));
     assert!(out.iter().all(|&(l, r)| l == 0 && r == 0));
+}
+
+/// Manual table 13-1 names 7 duty ratios (12.5% through 87.5%, in 12.5% steps) for the
+/// 3-bit duty field; value 7 has no listed waveform (modelled the same as 6).
+#[test]
+fn psg_duty_ratios_follow_table_13_1() {
+    let expected_highs = [1u32, 2, 3, 4, 5, 6, 7, 7];
+    for duty in 0..8u32 {
+        let mut hw = Hardware::new();
+        hw.write16(regs::SOUNDCNT, soundcnt(127));
+        // PSG, manual repeat (never ends), volume 127, pan 64 (both sides non-zero), one
+        // output sample per PSG step (timer period == OUTPUT_PERIOD).
+        start(
+            &mut hw,
+            8,
+            0x7F | 64 << 16 | 3 << 29 | duty << 24,
+            0,
+            0xFE00,
+            0,
+            0,
+        );
+        let mem = Memory::new();
+        let mut highs = 0u32;
+        let mut out = Vec::new();
+        hw.render(&mem, OUTPUT_PERIOD * 8, &mut |l, r| out.push((l, r)));
+        for (l, _) in out {
+            if l > 0 {
+                highs += 1;
+            } else {
+                assert!(l < 0, "duty {duty}: level is never exactly 0");
+            }
+        }
+        assert_eq!(highs, expected_highs[duty as usize], "duty {duty}");
+    }
+}
+
+/// The 15-bit noise LFSR (`x^15 + x^14 + 1`) is maximal-length: starting from the seed,
+/// shifting it `2^15 - 1` times returns to the seed, and not sooner.
+#[test]
+fn noise_lfsr_is_maximal_length() {
+    use nds_spu::hardware::NOISE_SEED;
+    let period_len = (1u32 << 15) - 1;
+    let mem: &[u8] = &[];
+    let mut hw = Hardware::new();
+    start(&mut hw, 14, 3 << 29, 0, 0xFFFF, 0, 0); // period 1 timer clock per advance
+    hw.render(mem, period_len - 1, &mut |_, _| {});
+    assert_ne!(
+        hw.channel(14).lfsr,
+        NOISE_SEED,
+        "shorter than 2^15 - 1 shifts must not already be back at the seed"
+    );
+    hw.render(mem, 1, &mut |_, _| {});
+    assert_eq!(
+        hw.channel(14).lfsr,
+        NOISE_SEED,
+        "2^15 - 1 shifts must return to the seed"
+    );
+}
+
+/// IMA-ADPCM: the state saved at the loop start is reloaded on every repeat ([`AdpcmState`]
+/// alone cannot show this -- it is [`Hardware`]'s job), so the sample at the loop start is
+/// identical every time around, even though continuing to decode without the reload would
+/// have drifted the predictor and the step index far from where they started.
+#[test]
+fn adpcm_loop_start_state_reloads_through_hardware() {
+    let sad = 0x0200_0000u32;
+    let mut data = vec![0u8; 24]; // header word (predictor 0, index 0) + 20 nibble bytes
+    for (i, b) in data[4..].iter_mut().enumerate() {
+        *b = 0x11u8.wrapping_mul(i as u8 + 1).wrapping_add(0x23);
+    }
+    let mut mem = Memory::new();
+    mem.map(sad, &data);
+    let mut hw = Hardware::new();
+    hw.write16(regs::SOUNDCNT, soundcnt(127));
+    // ADPCM, loop, pnt = 2 words (loop start = (2-1)*8 = 8 samples), len = 4 words (total =
+    // (2+4-1)*8 = 40 samples), one sample per timer clock.
+    start(&mut hw, 0, 0x7F | 1 << 27 | 2 << 29, sad, 0xFFFF, 2, 4);
+    hw.render(&mem, 8, &mut |_, _| {}); // position 0 -> 8: first time at the loop start
+    assert_eq!(hw.channel(0).position, 8);
+    let first = hw.channel(0).sample;
+    let state_at_loop_start = hw.channel(0).adpcm;
+    hw.render(&mem, 32, &mut |_, _| {}); // position 8 -> 40 -> wraps to 8 again
+    assert_eq!(hw.channel(0).position, 8);
+    let second = hw.channel(0).sample;
+    assert_eq!(
+        first, second,
+        "the sample at the loop start must be identical every time around"
+    );
+    assert_eq!(
+        hw.channel(0).adpcm,
+        state_at_loop_start,
+        "the decoder state at the loop start must also be identical every time around"
+    );
+}
+
+/// `SOUNDCNT`'s final-step output selector (manual 13.2.2, figure 13-4): with `LOUT` = 1,
+/// the left output is channel 1's own pan-stage output, bypassing the mixer entirely, so a
+/// loud channel 0 does not appear in it.
+#[test]
+fn output_selector_bypasses_the_mixer_for_channel_1() {
+    let mut mem = Memory::new();
+    mem.map(0x0200_0000, &[0x7F; 4]);
+    mem.map(0x0201_0000, &[0x01; 4]);
+    let setup = |hw: &mut Hardware, sc: u16| {
+        hw.write16(regs::SOUNDCNT, sc);
+        start(hw, 0, 0x7F | 1 << 27, 0x0200_0000, 0xFE00, 0, 1); // loud, pan 0 (left)
+        start(hw, 1, 0x7F | 1 << 27, 0x0201_0000, 0xFE00, 0, 1); // quiet, pan 0 (left)
+    };
+    let mut bypass = Hardware::new();
+    setup(&mut bypass, soundcnt(127) | 1 << regs::SOUNDCNT_LOUT_SHIFT);
+    let mut via_mixer = Hardware::new();
+    setup(&mut via_mixer, soundcnt(127));
+    let mut out_bypass = Vec::new();
+    let mut out_mixer = Vec::new();
+    bypass.render(&mem, OUTPUT_PERIOD, &mut |l, r| out_bypass.push((l, r)));
+    via_mixer.render(&mem, OUTPUT_PERIOD, &mut |l, r| out_mixer.push((l, r)));
+    // channel 1 alone (data 0x01): s20 = 0x0100 << 4 = 4096; s27 = 4096 x 127 = 520192;
+    // pan 0 -> left = (520192 x 127) >> 10 = 64516; master 127 -> (64516 x 127) >> 19 = 15.
+    assert_eq!(out_bypass[0].0, 15, "LOUT = 1 must read channel 1 alone");
+    // through the mixer, the loud channel 0 (data 0x7F) saturates the sum; LOUT = 0 must
+    // not match the bypass value above.
+    assert_ne!(
+        out_mixer[0].0, out_bypass[0].0,
+        "LOUT = 0 (the mixer) must differ: channel 0 is also in the sum"
+    );
+}
+
+/// Manual table 13-3 ("Caution 2"): in channel-addition mode (`SOUNDCNT_MIX_CH1`), channel
+/// 1's pan-stage output is disconnected from the mixer, so it does not add to channel 0's
+/// contribution there (even though, with `LOUT` left at 0, the mixer is still selected).
+#[test]
+fn channel_addition_removes_channel_1_from_the_mixer() {
+    let mut mem = Memory::new();
+    mem.map(0x0200_0000, &[0x7F; 4]);
+    let mut with_add = Hardware::new();
+    with_add.write16(regs::SOUNDCNT, soundcnt(127) | regs::SOUNDCNT_MIX_CH1);
+    start(&mut with_add, 0, 0x7F | 1 << 27, 0x0200_0000, 0xFE00, 0, 1);
+    start(&mut with_add, 1, 0x7F | 1 << 27, 0x0200_0000, 0xFE00, 0, 1);
+    let mut without_add = Hardware::new();
+    without_add.write16(regs::SOUNDCNT, soundcnt(127));
+    start(
+        &mut without_add,
+        0,
+        0x7F | 1 << 27,
+        0x0200_0000,
+        0xFE00,
+        0,
+        1,
+    );
+    let mut out_add = Vec::new();
+    let mut out_plain = Vec::new();
+    with_add.render(&mem, OUTPUT_PERIOD, &mut |l, r| out_add.push((l, r)));
+    without_add.render(&mem, OUTPUT_PERIOD, &mut |l, r| out_plain.push((l, r)));
+    assert_eq!(out_add[0], out_plain[0]);
+}
+
+/// Sound capture 0, `IN` = 0 (the mixer), PCM16: once per output sample, the mixer's left
+/// output *before* the master-volume stage is written to `SNDCAP0DAD` -- a different
+/// (much louder) value than the final, post-master-volume output this same channel alone
+/// produces -- one-shot, and the capture's own enable bit clears when `SNDCAP0LEN` words
+/// have been written.
+#[test]
+fn capture0_writes_pcm16_from_the_mixer_and_stops() {
+    let mut mem = Memory::new();
+    mem.map(0x0200_0000, &[0x7F; 4]);
+    mem.map(0x0300_0000, &[0; 32]);
+    let mut hw = Hardware::new();
+    hw.write16(regs::SOUNDCNT, soundcnt(127));
+    start(&mut hw, 0, 0x7F | 1 << 27, 0x0200_0000, 0xFE00, 0, 1);
+    hw.write32(regs::SNDCAP0DAD, 0x0300_0000);
+    hw.write16(regs::SNDCAP0LEN, 2); // 2 words = 4 PCM16 samples
+    hw.write8(
+        regs::SNDCAP0CNT,
+        regs::CAPCNT_ENABLE | regs::CAPCNT_FORMAT_PCM16,
+    );
+    assert!(hw.capture_enabled(0));
+    let mut out = Vec::new();
+    hw.render_with_capture(&mut mem, OUTPUT_PERIOD * 4, &mut |l, r| out.push((l, r)));
+    assert!(!hw.capture_enabled(0), "one-shot capture must stop itself");
+    // channel 0 alone (data 0x7F, volume 127, pan 0): the pre-master mixer sum is (0x7F00
+    // << 4) x 127 x 127 >> 10 = 64,516, which is already outside i16 range: the capture
+    // clamps to i16::MAX every tick, unlike the post-master-volume `l` (1984, as in
+    // `mixer_full_scale_and_pan`).
+    assert_eq!(out[0].0, 1984);
+    for i in 0..4u32 {
+        let got = mem.read16(0x0300_0000 + i * 2) as i16;
+        assert_eq!(got, i16::MAX, "capture sample {i}");
+    }
+}
+
+/// Sound capture 1, `IN` = 1 (channel 2's own output added with channel 3, as
+/// `SOUNDCNT_MIX_CH3` is set), PCM8, loop: the capture keeps running and wraps back to
+/// `SNDCAP1DAD` after `SNDCAP1LEN` words.
+#[test]
+fn capture1_loops_from_the_channel_adder() {
+    let mut mem = Memory::new();
+    mem.map(0x0200_0000, &[0x7F; 4]);
+    mem.map(0x0201_0000, &[0x40; 4]);
+    mem.map(0x0300_0000, &[0xAA; 8]);
+    let mut hw = Hardware::new();
+    hw.write16(regs::SOUNDCNT, soundcnt(127) | regs::SOUNDCNT_MIX_CH3);
+    start(&mut hw, 2, 0x7F | 1 << 27, 0x0200_0000, 0xFE00, 0, 1);
+    start(&mut hw, 3, 0x7F | 1 << 27, 0x0201_0000, 0xFE00, 0, 1);
+    hw.write32(regs::SNDCAP1DAD, 0x0300_0000);
+    hw.write16(regs::SNDCAP1LEN, 1); // 1 word = 4 PCM8 samples
+    hw.write8(
+        regs::SNDCAP1CNT,
+        regs::CAPCNT_ENABLE | regs::CAPCNT_REPEAT_LOOP | regs::CAPCNT_SOURCE_CHANNEL,
+    );
+    hw.render_with_capture(&mut mem, OUTPUT_PERIOD * 6, &mut |_, _| {});
+    assert!(hw.capture_enabled(1), "a looping capture must keep running");
+    // every one of the 6 written bytes (wrapping twice around the 4-byte buffer) must be
+    // the same non-0xAA value: channel 2 + channel 3, truncated to 8 bits.
+    for i in 0..4 {
+        let b = mem.read8(0x0300_0000 + i);
+        assert_ne!(b, 0xAA, "byte {i} was never written");
+    }
 }

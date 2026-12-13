@@ -90,3 +90,25 @@ impl Bus for [u8] {
         self.get(addr as usize).copied().unwrap_or(0)
     }
 }
+
+/// Write access to memory a sound capture unit can write into
+/// ([`crate::Hardware::render_with_capture`]). A write to an unmapped address is ignored,
+/// matching [`Bus`]'s "unmapped reads 0".
+pub trait BusMut: Bus {
+    /// Write one byte.
+    fn write8(&mut self, addr: u32, value: u8);
+
+    /// Write a little-endian halfword.
+    fn write16(&mut self, addr: u32, value: u16) {
+        let b = value.to_le_bytes();
+        self.write8(addr, b[0]);
+        self.write8(addr.wrapping_add(1), b[1]);
+    }
+}
+
+#[cfg(feature = "alloc")]
+impl BusMut for Memory {
+    fn write8(&mut self, addr: u32, value: u8) {
+        Memory::write8(self, addr, value);
+    }
+}

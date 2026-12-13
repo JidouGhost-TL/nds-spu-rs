@@ -3,7 +3,8 @@
 //! Pure Rust, zero-dependency model of the **Nintendo DS (NITRO) sound hardware**: the
 //! register file at `0x04000400`, sixteen channel generators (signed 8-bit PCM, signed
 //! 16-bit PCM and IMA-ADPCM on every channel, the PSG rectangle on channels 8-13 and noise
-//! on channels 14-15), and the stereo mixer with master volume.
+//! on channels 14-15), the stereo mixer with master volume, a final-step output selector
+//! and channel-addition mode, and the two sound capture units.
 //!
 //! It is the hardware half of a DS audio renderer: a sound driver (the NitroSDK SND
 //! sequencer in the companion crate `nitro-sequencer`, or any game's own engine, or a recorded
@@ -13,15 +14,23 @@
 //!
 //! - Register layout and fields: the official NITRO hardware definitions and the NITRO
 //!   Programming Manual, chapter 13 (formats, channel/format table, mixer, figure 13-7
-//!   bit widths).
+//!   bit widths, figure 13-4 and table 13-3 for the output selector and capture).
 //! - **Exact** (used as ground truth by `nitro-sequencer`'s byte-exact gate): the register file
 //!   as written and the busy flag of one-shot channels, counted in timer clocks
 //!   ([`Hardware::advance`]).
 //! - **Modelled, not verified against hardware** (no official description beyond the
-//!   manual's bit widths): sample-and-hold output without interpolation, the narrowing
-//!   shifts of the mixer, the pan law (`127 - pan` / `pan`), the PSG duty pattern, the noise
-//!   generator (a 15-bit maximal-length shift register, polynomial `x^15 + x^14 + 1`),
-//!   output selectors and capture (registers are stored, capture is not rendered).
+//!   manual's bit widths and narrative text): sample-and-hold output without
+//!   interpolation, the narrowing shifts of the mixer, the pan law (`127 - pan` / `pan`),
+//!   the PSG duty pattern, the noise generator (a 15-bit maximal-length shift register,
+//!   polynomial `x^15 + x^14 + 1`), the final-step output selector and channel-addition
+//!   mode ([`regs::SOUNDCNT_LOUT_SHIFT`] / `_ROUT_SHIFT` / [`regs::SOUNDCNT_MIX_CH1`] /
+//!   `_MIX_CH3`), and most of sound capture ([`Hardware::render_with_capture`]: which
+//!   source the `IN` bit selects, modelled; the capture clock, the pre/post-master-volume
+//!   tap point and bit 0 of `SNDCAPxCNT`, undocumented and our own choice). See the
+//!   crate's README for the full accuracy table and what each one was cross-checked
+//!   against.
+//! - **Not modelled at all**: the hold flag (`SOUNDxCNT` bit 15); no description of it
+//!   survives in the manual we have.
 //!
 //! ## Quickstart
 //!
@@ -63,9 +72,10 @@ pub mod regs;
 
 pub use adpcm::AdpcmState;
 pub use bus::Bus;
+pub use bus::BusMut;
 #[cfg(feature = "alloc")]
 pub use bus::Memory;
 pub use hardware::{
-    Channel, Hardware, RegWrite, BUS_CLOCK_HZ, OUTPUT_PERIOD, OUTPUT_RATE_FRACTION, OUTPUT_RATE_HZ,
-    TIMER_CLOCK_HZ,
+    Capture, Channel, Hardware, RegWrite, BUS_CLOCK_HZ, OUTPUT_PERIOD, OUTPUT_RATE_FRACTION,
+    OUTPUT_RATE_HZ, TIMER_CLOCK_HZ,
 };
