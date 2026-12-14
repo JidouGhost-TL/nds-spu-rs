@@ -19,6 +19,9 @@
 //!   `Hardware::render_with_capture` -- the same busy-flag counting, plus mixed output samples (every
 //!   `OUTPUT_PERIOD` timer clocks, 32,728 Hz) appended to an internal buffer and both capture units
 //!   writing into the mapped memory
+//! * `{"step":{"writes":"A,S,V;A,S,V;...","clocks":N[,"render":1]}}` -> `{"regs":"<hex>"}`: apply the
+//!   writes in order, advance (or render) by `N`, return the registers -- the batched form of
+//!   `write`* + `advance` + `regs`, one round trip per engine tick
 //! * `{"wav":{"path":"P"}}` -> `{"ok":true,"frames":N}`: write every rendered sample so far as a 16-bit
 //!   stereo WAV (header rate 32,728 Hz)
 //! * anything else -> `{"ok":false,"error":"..."}` (stream continues; a malformed line is not fatal)
@@ -118,6 +121,32 @@ fn main() {
                     "{\"ok\":true}".to_string()
                 }
                 None => "{\"ok\":false,\"error\":\"bad advance\"}".to_string(),
+            }
+        } else if line.contains("\"step\"") {
+            // {"step":{"writes":"addr,size,value;addr,size,value;...","clocks":N}}: apply the
+            // writes in order, then advance (or render, with "render":1), then return the
+            // registers -- one round trip per engine tick instead of one per register write.
+            let writes = field_str(&line, "writes").unwrap_or_default();
+            let mut ok = true;
+            for w in writes.split(';').filter(|w| !w.is_empty()) {
+                let f: Vec<u32> = w.split(',').filter_map(|x| x.parse().ok()).collect();
+                match f.as_slice() {
+                    [a, 1, v] => hw.write8(*a, *v as u8),
+                    [a, 2, v] => hw.write16(*a, *v as u16),
+                    [a, 4, v] => hw.write32(*a, *v),
+                    _ => ok = false,
+                }
+            }
+            let clocks = field_u32(&line, "clocks").unwrap_or(0);
+            if line.contains("\"render\":1") {
+                hw.render_with_capture(&mut mem, clocks, &mut |l, r| rendered.push((l, r)));
+            } else if clocks > 0 {
+                hw.advance(clocks);
+            }
+            if ok {
+                format!("{{\"regs\":\"{}\"}}", hex(hw.registers()))
+            } else {
+                "{\"ok\":false,\"error\":\"bad step\"}".to_string()
             }
         } else if line.contains("\"map\"") {
             match (field_u32(&line, "addr"), field_str(&line, "path")) {
