@@ -470,7 +470,7 @@ fn pcm8_and_pcm16_agree_on_the_same_level() {
 }
 
 /// The data shift field divides by 1, 2, 4 and 16, and the noise channel's output is the
-/// sequence of the modelled shift register (first 32 levels pinned, computed independently
+/// sequence of the noise shift register (first 32 levels pinned, computed independently
 /// from the seed and the feedback mask).
 #[test]
 fn data_shift_and_noise_sequence() {

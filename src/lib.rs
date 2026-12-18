@@ -21,14 +21,19 @@
 //! - **Modelled, not verified against hardware** (no official description beyond the
 //!   manual's bit widths and narrative text): sample-and-hold output without
 //!   interpolation, the narrowing shifts of the mixer, the pan law (`127 - pan` / `pan`),
-//!   the PSG duty pattern, the noise generator (a 15-bit maximal-length shift register,
-//!   polynomial `x^15 + x^14 + 1`), the final-step output selector and channel-addition
+//!   the PSG duty pattern, the final-step output selector and channel-addition
 //!   mode ([`regs::SOUNDCNT_LOUT_SHIFT`] / `_ROUT_SHIFT` / [`regs::SOUNDCNT_MIX_CH1`] /
 //!   `_MIX_CH3`), and most of sound capture ([`Hardware::render_with_capture`]: which
 //!   source the `IN` bit selects, modelled; the capture clock, the pre/post-master-volume
 //!   tap point and bit 0 of `SNDCAPxCNT`, undocumented and our own choice). See the
 //!   crate's README for the full accuracy table and what each one was cross-checked
 //!   against.
+//! - **Publicly known hardware behaviour, not from the official documentation**: the noise
+//!   generator (a 15-bit shift register, polynomial `x^15 + x^14 + 1`; see
+//!   [`hardware::NOISE_SEED`] and [`hardware::NOISE_FEEDBACK`]). The manual documents neither
+//!   its seed, its feedback mask, its shift direction nor its output polarity; the values
+//!   used are the publicly known ones, covered by unit tests only and by no retail-driver
+//!   golden.
 //! - **Not modelled at all**: the hold flag (`SOUNDxCNT` bit 15); no description of it
 //!   survives in the manual we have.
 //!

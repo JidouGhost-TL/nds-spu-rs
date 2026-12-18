@@ -20,10 +20,19 @@ pub const OUTPUT_RATE_FRACTION: (u32, u32) = (BUS_CLOCK_HZ, 1024);
 /// Full-scale level of the PSG rectangle and the noise generator (16-bit units).
 pub const PSG_LEVEL: i32 = 0x7FFF;
 /// Initial state of the noise generator's 15-bit shift register.
+///
+/// Provenance: this value, [`NOISE_FEEDBACK`], the shift direction (right) and the output
+/// polarity (low when the bit shifted out is 1) are publicly known behaviour of the DS sound
+/// hardware. They are not taken from Nintendo's SDK documentation, which does not document
+/// them, and they were not derived or measured for this crate. They are covered by unit
+/// tests only, not by a retail-driver golden. See the README, "Where the noise generator
+/// comes from".
 pub const NOISE_SEED: u16 = 0x7FFF;
 /// Feedback mask of the noise generator, applied after the right shift when the bit shifted
-/// out is 1: bits 14 and 13, i.e. the polynomial `x^15 + x^14 + 1`. Modelled; see the
-/// README's accuracy table.
+/// out is 1: bits 14 and 13, i.e. the polynomial `x^15 + x^14 + 1`.
+///
+/// Publicly known hardware behaviour, not from Nintendo's SDK documentation and covered by
+/// unit tests only; see [`NOISE_SEED`] for the provenance.
 pub const NOISE_FEEDBACK: u16 = 0x6000;
 
 /// Offset of `SOUNDCNT` in the register file.

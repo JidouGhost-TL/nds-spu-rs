@@ -24,5 +24,6 @@ First public release.
 
 Accuracy is documented in the README: the register layout follows the official
 documentation; one-shot busy timing is checked against register streams derived from the
-retail sound driver; the mixer, PSG, noise and capture behaviour are modelled and not
-verified against hardware.
+retail sound driver; the mixer, PSG and capture behaviour are modelled and not verified
+against hardware; the noise generator uses the publicly known hardware constants, which the
+official documentation does not give, and has unit tests only.
