@@ -11,6 +11,17 @@ repository = "https://github.com/JidouGhost-TL/nds-spu-rs"
 homepage = "https://github.com/JidouGhost-TL/nds-spu-rs"
 keywords = ["nds", "nitro", "audio", "synthesizer", "emulator"]
 categories = ["multimedia::audio", "emulators", "no-std"]
+documentation = "https://docs.rs/nds-spu"
+include = [
+    "/src/**",
+    "/tests/**",
+    "/examples/**",
+    "/benches/**",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE-APACHE",
+    "/LICENSE-MIT",
+]
 
 [dependencies]
 
@@ -20,3 +31,27 @@ std = ["alloc"]
 alloc = []
 
 [dev-dependencies]
+
+[[example]]
+name = "replay_raw"
+required-features = ["std"]
+
+[[example]]
+name = "spu_server"
+required-features = ["std"]
+
+[[test]]
+name = "unit"
+required-features = ["alloc"]
+
+[[test]]
+name = "golden"
+required-features = ["alloc"]
+
+[[bench]]
+name = "mix"
+harness = false
+required-features = ["std"]
+
+[package.metadata.docs.rs]
+all-features = true
