@@ -21,15 +21,33 @@ pub const OUTPUT_RATE_FRACTION: (u32, u32) = (BUS_CLOCK_HZ, 1024);
 pub const PSG_LEVEL: i32 = 0x7FFF;
 /// Initial state of the noise generator's 15-bit shift register.
 pub const NOISE_SEED: u16 = 0x7FFF;
+/// Feedback mask of the noise generator, applied after the right shift when the bit shifted
+/// out is 1: bits 14 and 13, i.e. the polynomial `x^15 + x^14 + 1`. Modelled; see the
+/// README's accuracy table.
+pub const NOISE_FEEDBACK: u16 = 0x6000;
 
-/// State of one channel generator.
+/// Offset of `SOUNDCNT` in the register file.
+const SOUNDCNT_OFFSET: usize = (regs::SOUNDCNT - regs::BASE) as usize;
+/// Offset of `SNDCAP0CNT` in the register file (`SNDCAP1CNT` is the next byte).
+const SNDCAP0CNT_OFFSET: usize = (regs::SNDCAP0CNT - regs::BASE) as usize;
+/// Bytes of one channel's register block, as an index stride.
+const STRIDE: usize = regs::CHANNEL_STRIDE as usize;
+/// Offset of the byte of `SOUNDxCNT` that holds the start / busy flag (bits 24-31).
+const CNT_BUSY_BYTE: usize = 3;
+/// The start / busy flag within [`CNT_BUSY_BYTE`].
+const CNT_BUSY_BIT: u8 = (regs::CNT_START >> 24) as u8;
+
+/// State of one channel generator (read-only view, [`Hardware::channel`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Channel {
     /// The channel is playing (`SOUNDxCNT` bit 31 reads 1).
     pub busy: bool,
     /// Timer clocks accumulated since the last sample advance.
     pub carry: u32,
-    /// Samples advanced since the start (wraps into the loop for looping channels).
+    /// Position of the sample being output, in samples from the start of the data (wraps
+    /// into the loop for looping channels). Only [`Hardware::render`] and
+    /// [`Hardware::render_with_capture`] move it; [`Hardware::advance`] does not.
     pub position: u32,
     /// Total sample advances since the start (never wraps; drives the one-shot end).
     pub advances: u64,
@@ -50,12 +68,12 @@ pub struct Channel {
 /// State of one sound capture unit ([`Hardware::render_with_capture`]).
 ///
 /// Capture 0 is clocked by channel 1's timer and capture 1 by channel 3's: the official
-/// `SND_SetupCapture` reference says the capture frequency is set with the corresponding
-/// channel's timer ("タイマーはチャンネル1と共通です" / "...チャンネル3と共通です"). Each
-/// timer period (`0x10000 - SOUNDxTMR` timer clocks, counted from the capture's own
+/// `SND_SetupCapture` function reference says each capture unit shares its timer with that
+/// channel. Each timer period (`0x10000 - SOUNDxTMR` timer clocks, counted from the capture's own
 /// enable) the unit samples its source as it is at that instant. Where in the mixer the
 /// source is tapped (pre/post master volume) is still our own choice, see the README.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Capture {
     /// Samples written since the capture started (wraps to 0 on loop).
     pub position: u32,
@@ -70,7 +88,15 @@ pub struct Capture {
 /// bytes are what [`Hardware::registers`] returns). Time advances in timer clocks with
 /// [`Hardware::advance`] (busy flags only, no sample data needed) or
 /// [`Hardware::render`] (busy flags plus mixed output); both use the same counting, so a
-/// channel stops at the same instant either way.
+/// one-shot channel stops at the same timer clock either way, also when calls to the two
+/// are interleaved on one instance. Only `render` reads sample data, though: after an
+/// `advance`, the audio of a channel that was already playing continues from the data
+/// position the last `render` left, not from where its timer now is. Use one or the other
+/// for a given instance unless only the busy flags matter.
+///
+/// Nothing here fails: like the hardware, a write to an address outside the sound block
+/// is ignored and a read of one returns 0, so there is no error type. The methods that
+/// take a channel or capture-unit *index* panic when it is out of range.
 #[derive(Debug, Clone)]
 pub struct Hardware {
     regs: [u8; regs::LEN],
@@ -124,6 +150,10 @@ impl Hardware {
     }
 
     /// State of capture unit `cap` (0 or 1).
+    ///
+    /// # Panics
+    ///
+    /// If `cap` is not 0 or 1.
     pub fn capture(&self, cap: usize) -> &Capture {
         &self.captures[cap]
     }
@@ -133,9 +163,9 @@ impl Hardware {
         self.read8(regs::SNDCAP0CNT + cap as u32)
     }
 
-    /// Whether capture unit `cap` is running.
+    /// Whether capture unit `cap` (0 or 1) is running; `false` for any other index.
     pub fn capture_enabled(&self, cap: usize) -> bool {
-        self.cap_cnt(cap) & regs::CAPCNT_ENABLE != 0
+        cap < 2 && self.cap_cnt(cap) & regs::CAPCNT_ENABLE != 0
     }
 
     /// Start (or stop) logging register writes, e.g. to replay them on other hardware.
@@ -169,13 +199,23 @@ impl Hardware {
     }
 
     /// Channel generator state.
+    ///
+    /// # Panics
+    ///
+    /// If `ch` is not below [`regs::CHANNELS`].
     pub fn channel(&self, ch: usize) -> &Channel {
         &self.channels[ch]
     }
 
     /// Whether channel `ch` is playing.
+    ///
+    /// # Panics
+    ///
+    /// If `ch` is not below [`regs::CHANNELS`].
+    #[inline]
     pub fn busy(&self, ch: usize) -> bool {
-        self.regs[ch * 16 + 3] & 0x80 != 0
+        assert!(ch < regs::CHANNELS, "channel index out of range");
+        self.regs[ch * STRIDE + CNT_BUSY_BYTE] & CNT_BUSY_BIT != 0
     }
 
     /// Bitmask of playing channels.
@@ -184,13 +224,19 @@ impl Hardware {
     }
 
     /// `SOUNDxCNT` of a channel.
+    ///
+    /// # Panics
+    ///
+    /// If `ch` is not below [`regs::CHANNELS`].
+    #[inline]
     pub fn cnt(&self, ch: usize) -> u32 {
-        rd32(&self.regs, ch * 16)
+        assert!(ch < regs::CHANNELS, "channel index out of range");
+        rd32(&self.regs, ch * STRIDE)
     }
 
     /// `SOUNDCNT`.
     pub fn soundcnt(&self) -> u16 {
-        rd16(&self.regs, 0x100)
+        rd16(&self.regs, SOUNDCNT_OFFSET)
     }
 
     /// Read a register byte (addresses outside the sound block read 0).
@@ -205,16 +251,16 @@ impl Hardware {
 
     /// Read a register halfword.
     pub fn read16(&self, addr: u32) -> u16 {
-        u16::from_le_bytes([self.read8(addr), self.read8(addr + 1)])
+        u16::from_le_bytes([self.read8(addr), self.read8(addr.wrapping_add(1))])
     }
 
     /// Read a register word.
     pub fn read32(&self, addr: u32) -> u32 {
         u32::from_le_bytes([
             self.read8(addr),
-            self.read8(addr + 1),
-            self.read8(addr + 2),
-            self.read8(addr + 3),
+            self.read8(addr.wrapping_add(1)),
+            self.read8(addr.wrapping_add(2)),
+            self.read8(addr.wrapping_add(3)),
         ])
     }
 
@@ -229,17 +275,19 @@ impl Hardware {
         if o >= regs::LEN {
             return;
         }
-        if o < 0x100 && o % 16 == 3 {
-            let ch = o / 16;
-            let was = self.regs[o] & 0x80 != 0;
+        if o < SOUNDCNT_OFFSET && o % STRIDE == CNT_BUSY_BYTE {
+            let ch = o / STRIDE;
+            let was = self.regs[o] & CNT_BUSY_BIT != 0;
             self.regs[o] = value;
-            if value & 0x80 != 0 && !was {
+            if value & CNT_BUSY_BIT == 0 {
+                self.channels[ch].busy = false;
+            } else if !was {
                 self.start(ch);
             }
             return;
         }
-        if o == 0x108 || o == 0x109 {
-            let cap = o - 0x108;
+        if o == SNDCAP0CNT_OFFSET || o == SNDCAP0CNT_OFFSET + 1 {
+            let cap = o - SNDCAP0CNT_OFFSET;
             let was = self.regs[o] & regs::CAPCNT_ENABLE != 0;
             self.regs[o] = value;
             if value & regs::CAPCNT_ENABLE != 0 && !was {
@@ -255,7 +303,7 @@ impl Hardware {
         self.record(addr, 2, u32::from(value));
         let b = value.to_le_bytes();
         self.store8(addr, b[0]);
-        self.store8(addr + 1, b[1]);
+        self.store8(addr.wrapping_add(1), b[1]);
     }
 
     /// Write a register word (little-endian, low byte first).
@@ -263,7 +311,7 @@ impl Hardware {
         self.record(addr, 4, value);
         let b = value.to_le_bytes();
         for (i, v) in b.iter().enumerate() {
-            self.store8(addr + i as u32, *v);
+            self.store8(addr.wrapping_add(i as u32), *v);
         }
     }
 
@@ -277,14 +325,14 @@ impl Hardware {
     }
 
     fn period(&self, ch: usize) -> u32 {
-        0x10000 - u32::from(rd16(&self.regs, ch * 16 + 8))
+        0x1_0000 - u32::from(rd16(&self.regs, ch * STRIDE + regs::TMR as usize))
     }
 
     /// Length of a channel's data in samples (`PNT + LEN` words) and its loop start.
     fn extent(&self, ch: usize, fmt: Format) -> (u32, u32) {
-        let o = ch * 16;
-        let pnt = u32::from(rd16(&self.regs, o + 10));
-        let len = rd32(&self.regs, o + 12) & 0x3F_FFFF;
+        let o = ch * STRIDE;
+        let pnt = u32::from(rd16(&self.regs, o + regs::PNT as usize));
+        let len = rd32(&self.regs, o + regs::LEN_REG as usize) & regs::LEN_MASK;
         let words = pnt + len;
         match fmt {
             Format::Pcm8 => (words * 4, pnt * 4),
@@ -296,7 +344,8 @@ impl Hardware {
 
     /// Advance every playing channel by `clocks` timer clocks without producing output:
     /// one-shot channels whose data ran out clear their busy flag. This is the part of the
-    /// hardware a sound driver observes.
+    /// hardware a sound driver observes. Sample positions are not moved (see the type's
+    /// documentation).
     pub fn advance(&mut self, clocks: u32) {
         for ch in 0..regs::CHANNELS {
             if !self.busy(ch) {
@@ -321,14 +370,14 @@ impl Hardware {
     }
 
     fn stop_at_end(&mut self, ch: usize) {
-        self.regs[ch * 16 + 3] &= 0x7F;
+        self.regs[ch * STRIDE + CNT_BUSY_BYTE] &= !CNT_BUSY_BIT;
         let c = &mut self.channels[ch];
         c.busy = false;
         c.sample = 0;
     }
 
     fn stop_capture_at_end(&mut self, cap: usize) {
-        self.regs[0x108 + cap] &= !regs::CAPCNT_ENABLE;
+        self.regs[SNDCAP0CNT_OFFSET + cap] &= !regs::CAPCNT_ENABLE;
         self.captures[cap] = Capture::default();
     }
 
@@ -423,7 +472,7 @@ impl Hardware {
         };
         let dad_addr = regs::SNDCAP0DAD + cap as u32 * 8;
         let len_addr = regs::SNDCAP0LEN + cap as u32 * 8;
-        let dad = self.read32(dad_addr) & 0x07FF_FFFC;
+        let dad = self.read32(dad_addr) & regs::ADDRESS_MASK;
         let len_words = u32::from(self.read16(len_addr)).max(1);
         let total = len_words * if pcm16 { 2 } else { 4 };
         let pos = self.captures[cap].position;
@@ -445,11 +494,11 @@ impl Hardware {
     }
 
     fn step_channel<B: Bus + ?Sized>(&mut self, bus: &B, ch: usize, clocks: u32) {
-        let o = ch * 16;
+        let o = ch * STRIDE;
         let cnt = self.cnt(ch);
         let fmt = Format::from_bits(cnt >> regs::CNT_FORMAT_SHIFT);
         let rep = Repeat::from_bits(cnt >> regs::CNT_REPEAT_SHIFT);
-        let sad = rd32(&self.regs, o + 4) & 0x07FF_FFFC;
+        let sad = rd32(&self.regs, o + regs::SAD as usize) & regs::ADDRESS_MASK;
         let period = self.period(ch);
         let (total, loop_start) = self.extent(ch, fmt);
         if fmt != Format::PsgNoise && rep.ends() && total == 0 {
@@ -467,7 +516,11 @@ impl Hardware {
             let c = &mut self.channels[ch];
             c.advances += 1;
             c.position += 1;
-            if fmt != Format::PsgNoise && c.position >= total {
+            // A one-shot channel ends by its count of timer periods, exactly as `advance`
+            // counts it, so the busy flag drops at the same clock even when an `advance`
+            // left `position` behind.
+            let ended = rep.ends() && c.advances >= u64::from(total);
+            if fmt != Format::PsgNoise && (ended || c.position >= total) {
                 if rep.ends() {
                     self.channels[ch].carry = 0;
                     self.stop_at_end(ch);
@@ -536,7 +589,7 @@ impl Hardware {
                     let bit = c.lfsr & 1;
                     c.lfsr >>= 1;
                     if bit != 0 {
-                        c.lfsr ^= 0x6000;
+                        c.lfsr ^= NOISE_FEEDBACK;
                         -PSG_LEVEL as i16
                     } else {
                         PSG_LEVEL as i16
@@ -560,7 +613,7 @@ impl Hardware {
         let s20 = (i64::from(self.channels[ch].sample) << 4)
             >> regs::DATA_SHIFT[((cnt >> regs::CNT_SHIFT_SHIFT) & 3) as usize];
         let s27 = s20 * i64::from(cnt & regs::CNT_VOLUME_MASK);
-        let pan = i64::from((cnt >> regs::CNT_PAN_SHIFT) & 0x7F);
+        let pan = i64::from((cnt >> regs::CNT_PAN_SHIFT) & regs::CNT_PAN_MASK);
         ((s27 * (127 - pan)) >> 10, (s27 * pan) >> 10)
     }
 

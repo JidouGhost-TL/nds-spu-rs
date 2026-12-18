@@ -38,7 +38,8 @@ impl AdpcmState {
 
     /// Decode one 4-bit code and return the new sample.
     pub fn decode(&mut self, code: u8) -> i16 {
-        let step = STEP_TABLE[self.index as usize];
+        // `index` is a public field: clamp it so a hand-built state cannot index past the table
+        let step = STEP_TABLE[usize::from(self.index.min(88))];
         let mut diff = step >> 3;
         if code & 1 != 0 {
             diff += step >> 2;

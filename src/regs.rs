@@ -44,6 +44,12 @@ pub const SNDCAP1DAD: u32 = 0x0400_0518;
 /// `SNDCAP1LEN` address.
 pub const SNDCAP1LEN: u32 = 0x0400_051C;
 
+/// Bits of `SOUNDxSAD` and `SNDCAPxDAD` this model uses as the address: bits 2-26 (a
+/// word-aligned address inside the 27-bit field; the two low bits are ignored).
+pub const ADDRESS_MASK: u32 = 0x07FF_FFFC;
+/// Bits of `SOUNDxLEN` that hold the length: bits 0-21.
+pub const LEN_MASK: u32 = 0x3F_FFFF;
+
 /// `SOUNDxCNT` volume (`0..=127`), bits 0-6.
 pub const CNT_VOLUME_MASK: u32 = 0x7F;
 /// `SOUNDxCNT` data shift (volume divider: 0, 1, 2, 4 bits), bits 8-9.
@@ -52,6 +58,8 @@ pub const CNT_SHIFT_SHIFT: u32 = 8;
 pub const CNT_HOLD: u32 = 1 << 15;
 /// `SOUNDxCNT` pan (`0` left .. `64` centre .. `127` right), bits 16-22.
 pub const CNT_PAN_SHIFT: u32 = 16;
+/// Mask of the pan field after shifting by [`CNT_PAN_SHIFT`].
+pub const CNT_PAN_MASK: u32 = 0x7F;
 /// `SOUNDxCNT` PSG duty (`0..=7`), bits 24-26.
 pub const CNT_DUTY_SHIFT: u32 = 24;
 /// `SOUNDxCNT` repeat mode (0 manual, 1 loop, 2 one-shot), bits 27-28.
@@ -90,9 +98,8 @@ pub const CAPCNT_ENABLE: u8 = 1 << 7;
 /// `SNDCAP0CNT` / `SNDCAP1CNT` data format, bit 3: `0` PCM16, `1` PCM8. The polarity
 /// follows the official `SNDCaptureFormat` enum (`SND_CAPTURE_FORMAT_PCM16` = 0,
 /// `SND_CAPTURE_FORMAT_PCM8` = 1, `nitro/snd/common/capture.h`) together with our own
-/// decompile of a retail `SND_SetupCapture` (A22E's ARM7, `0x037ff504`), which writes
-/// `out | format << 3 | (loopFlag == 0) << 2 | in << 1`. An earlier version of this crate
-/// had both this bit and [`CAPCNT_ONE_SHOT`] inverted.
+/// decompile of a retail title's `SND_SetupCapture`, which writes
+/// `out | format << 3 | (loopFlag == 0) << 2 | in << 1`.
 pub const CAPCNT_FORMAT_PCM8: u8 = 1 << 3;
 /// `SNDCAP0CNT` / `SNDCAP1CNT` repeat, bit 2: `0` loop back to `SNDCAPxDAD`, `1` one-shot
 /// (stop and clear the enable bit after `SNDCAPxLEN` words). Same sources as

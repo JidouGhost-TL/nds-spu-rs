@@ -1,10 +1,8 @@
-//! A one-``Hardware``-instance, line-JSON stdin/stdout server: lets another process (not Rust) drive this
-//! crate's own chip model in lockstep with its own CPU emulation, instead of hand-duplicating the busy-bit
-//! timing formula. Written for ds-research's SDFDAT own-engine Unicorn harness
-//! (`scripts/sdfdat_engine_harness.py`, internal-docs/snd-own-engine.md SS F2): that harness runs a title's
-//! real retail ARM7 code in Unicorn, which needs *this* crate's hardware model (the one `sdfdat-audio`'s
-//! `Engine` will eventually use) deciding when a one-shot channel's busy bit clears, not a second,
-//! independently-written copy of the same formula that could quietly drift from this crate's own behaviour.
+//! A one-`Hardware`-instance, line-JSON stdin/stdout server: lets another process (not Rust) drive this
+//! crate's chip model in lockstep with its own CPU emulation, instead of keeping a second copy of the
+//! busy-flag timing. Written for a harness that runs a title's own sound engine code in a CPU emulator:
+//! that code polls the busy flags, so the harness needs this crate deciding when a one-shot channel
+//! ends.
 //!
 //! Protocol: one JSON object per line on stdin, one JSON object per line on stdout, in order, no batching.
 //!

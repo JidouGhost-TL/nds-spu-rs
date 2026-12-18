@@ -35,28 +35,37 @@
 //! ## Quickstart
 //!
 //! ```rust
-//! use nds_spu::{Hardware, Memory, regs};
+//! use nds_spu::{regs, Hardware};
 //!
-//! // a 16-sample PCM8 ramp at 0x02000000, looped
-//! let mut mem = Memory::new();
-//! let wave: Vec<u8> = (0..16).map(|i| (i * 8) as u8).collect();
-//! mem.map(0x0200_0000, &wave);
+//! // A 16-sample PCM8 ramp. A byte slice is a `Bus` mapped at address 0; with the `alloc`
+//! // feature, `Memory` places any number of regions at any address.
+//! let wave: [u8; 16] = core::array::from_fn(|i| (i * 8) as u8);
 //!
 //! let mut hw = Hardware::new();
 //! hw.write16(regs::SOUNDCNT, 0x807F); // enable, master volume 127
-//! let ch = regs::BASE;               // channel 0
-//! hw.write32(ch + regs::SAD, 0x0200_0000);
+//! let ch = regs::BASE; // channel 0
+//! hw.write32(ch + regs::SAD, 0);
 //! hw.write16(ch + regs::TMR, 0xFE00); // 16_756_991 / 512 Hz
 //! hw.write16(ch + regs::PNT, 0);
 //! hw.write32(ch + regs::LEN_REG, 4); // 4 words = 16 samples
 //! // volume 127, pan 64, loop, PCM8, start
 //! hw.write32(ch + regs::CNT, 0x7F | 64 << 16 | 1 << 27 | 1 << 31);
 //!
-//! let mut out = Vec::new();
-//! hw.render(&mem, 512 * 64, &mut |l, r| out.push((l, r)));
-//! assert_eq!(out.len(), 64);
+//! let mut out = [(0i16, 0i16); 64];
+//! let mut n = 0;
+//! hw.render(&wave[..], 512 * 64, &mut |l, r| {
+//!     out[n] = (l, r);
+//!     n += 1;
+//! });
+//! assert_eq!(n, 64);
 //! assert!(out.iter().any(|&(l, _)| l != 0));
 //! ```
+//!
+//! ## Features
+//!
+//! - `std` (default): implies `alloc`; nothing else.
+//! - `alloc`: `Memory` and the register-write log (`Hardware::log_writes`).
+//! - neither: the hardware model itself needs no allocator.
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![forbid(unsafe_code)]

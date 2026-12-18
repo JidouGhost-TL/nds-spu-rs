@@ -21,6 +21,12 @@ fn u32le(b: &[u8], o: usize) -> u32 {
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    if a.len() < 4 {
+        eprintln!(
+            "usage: replay_raw <in.stream> <in.data> <out.pcm> [--clocks-per-tick N] [--data-base ADDR]"
+        );
+        std::process::exit(2);
+    }
     let stream = std::fs::read(&a[1]).unwrap();
     let data = std::fs::read(&a[2]).unwrap();
     let out = &a[3];
